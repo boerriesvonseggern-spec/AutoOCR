@@ -1,3 +1,9 @@
+<<<<<<< HEAD
+=======
+# Textbook output
+OCR_Output/
+
+>>>>>>> 0988d26 (Initial Config)
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]
