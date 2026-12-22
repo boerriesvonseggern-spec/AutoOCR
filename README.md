@@ -1,69 +1,68 @@
 # AutoOCR
 
-A single-file, chapter-aware wrapper around
-[`marker_single`](https://github.com/datalab-to/marker) for turning one PDF or
-a directory of PDFs into per-chapter marker output without exhausting GPU
-memory.
+AutoOCR is a lightweight, single-file wrapper around
+[`marker-pdf`](https://github.com/datalab-to/marker) for converting entire
+books into chapter-by-chapter markdown on a single consumer or workstation
+GPU without running out of memory.
 
-`autoocr.py` only orchestrates marker; the actual OCR is still marker-pdf.
-All state lives in plain files (`chapters.json`, logs, per-chapter metadata),
+Instead of sending a whole textbook to marker at once, AutoOCR first splits
+the PDF into editable sections using its bookmarks (or a sensible fallback
+when there are none), then converts each chapter page range separately in
+bounded batches. Each batch runs in its own subprocess so Python, ONNX and
+CUDA memory are released between batches. Failed batches are automatically
+split in half and retried, and completed chapters are recorded on disk, so a
+long OCR run is resumable and easy to debug. Marker's output is kept in a normal folder structure, with one folder per
+chapter and an optional stitched `book.md` for the whole book.
+
+`autoocr.py` only wraps marker, all states live in plain files (`chapters.json`, logs, per-chapter metadata),
 so runs are inspectable, editable and resumable.
 
-## Install
+## Installation
 
-The wrapper itself needs only:
+Requirements:
 
 - Python 3.10+
-- `pypdfium2` and `Pillow` (both are installed by `marker-pdf`)
-- `marker-pdf` in the same environment, providing `marker_single`
+- `marker-pdf` (provides `marker_single`, `pypdfium2` and `Pillow`)
 - `pypdf` (pure Python; used by `bind` to write PDF outline bookmarks)
-
-If you are creating the environment from scratch:
 
 ```bash
 conda create -n AutoOCR python=3.12 -y
 conda activate AutoOCR
 pip install marker-pdf pypdf
-# pypdfium2 and Pillow come with marker-pdf; verify with:
 python autoocr.py doctor
 ```
 
-Known working versions in the environment used to develop this:
-
-- Python 3.13.0, marker-pdf 2.2.1, surya-ocr 0.24.1, indra-ocr 1.3.1
-- torch 2.14.0+cu130, pypdfium2 5.10.1, Pillow 13.0.0, pypdf 7.4.2
-- NVIDIA RTX 2080 Super Max-Q, 8 GB VRAM, compute capability 7.5
+For the higher-quality VLM modes (`balanced` and `vllm`), AutoOCR also needs
+a GPU and either Podman/Docker or an existing Surya vLLM server. `fast` mode
+runs locally with just the Python environment.
 
 ## Quick start
 
 ```bash
 # 1. Create/check the chapter plan (reads the PDF's top-level bookmarks).
-python autoocr.py plan ../TestRuns/GriffElectroDyn/griffiths_4ed.pdf
+python autoocr.py plan book.pdf
 
 # 2. Render a contact sheet and text snippets for every chapter boundary.
-python autoocr.py preview ../TestRuns/GriffElectroDyn/griffiths_4ed.pdf --open
+python autoocr.py preview book.pdf --open
 
 # 3. Edit chapters.json if a range is wrong, then inspect again if needed.
 #    (start/end are 0-based PDF page indices, inclusive - same as marker.)
 
 # 4. OCR everything. Resumable; Ctrl-C is clean and skips finished chapters.
-#    balanced = high quality: keeps the PDF's embedded text and uses the VLM
-#    for math/tables/scans. Needs podman/docker + GPU (first run pulls ~9 GB).
-python autoocr.py run ../TestRuns/GriffElectroDyn/griffiths_4ed.pdf --mode balanced
+python autoocr.py run book.pdf --mode balanced
 
 # 5. Check progress / assemble the whole book.
-python autoocr.py status ../TestRuns/GriffElectroDyn/griffiths_4ed.pdf
-python autoocr.py stitch ../TestRuns/GriffElectroDyn/griffiths_4ed.pdf
+python autoocr.py status book.pdf
+python autoocr.py stitch book.pdf
 ```
 
-By default output goes under `./OCR_Output/<pdf-stem>/` relative to the
-current directory. Pass `--out /some/dir` to change it.
+Output goes under `./OCR_Output/<pdf-stem>/` by default. Pass `--out /some/dir`
+to change it.
 
-Starting with one chapter or a chapter you care about:
+To start with one chapter:
 
 ```bash
-python autoocr.py run ../TestRuns/GriffElectroDyn/griffiths_4ed.pdf \
-    --only 2 --mode balanced
+python autoocr.py run book.pdf --only 2 --mode balanced
 ```
 
 `--only` takes 1-based chapter numbers from `plan`/`status`, e.g. `--only 2`
@@ -73,15 +72,15 @@ or `--only 1,3-5`. `--dry-run` prints what would run without starting marker.
 
 ```text
 OCR_Output/
-└── griffiths_4ed/
+└── book/
     ├── chapters.json                 # editable plan: page ranges + titles
     ├── source.json                   # source PDF path/size/mtime
     ├── autoocr.log                   # per-book run log
     ├── preview/
-    │   ├── chapters_contact_sheet.png
+    │   ├── chapters_contact_sheet.png # picture of first/last page of each chapter
     │   └── chapters_preview.txt
     ├── chapters/
-    │   └── 01_1_vector_analysis/
+    │   └── 01_1_introduction/
     │       ├── chapter.md            # merged markdown for this chapter
     │       ├── chapter_meta.json     # marker metadata per marker call
     │       ├── _autoocr.json         # done/failed state, parts, timings
@@ -93,25 +92,25 @@ OCR_Output/
 `chapters.json` is the source of truth. Each chapter has:
 
 ```json
-{"title": "2 Electrostatics", "start": 77, "end": 130,
- "kind": "chapter", "slug": "02_2_electrostatics"}
+{"title": "1 Introduction", "start": 10, "end": 30,
+ "kind": "chapter", "slug": "01_1_introduction"}
 ```
 
 `start` and `end` are **0-based inclusive PDF page indices**, exactly what
 `marker_single --page_range` expects. `preview` and `plan` also print the
 1-based viewer page numbers so you can cross-check with a PDF reader. Edit
 `start`/`end` freely (keep chapters non-overlapping and ordered), or change
-`slug` to change the folder name. Do not run two books with the same PDF
+`slug` to change the folder name. Avoid running two books with the same PDF
 basename into the same `--out` root; their folders would collide.
 
 Other useful commands:
 
 ```bash
 # Print extracted text for 0-based PDF page indices (sanity-check a boundary).
-python autoocr.py show ../TestRuns/GriffElectroDyn/griffiths_4ed.pdf --pages 19-21
+python autoocr.py show book.pdf --pages 19-21
 
 # Recreate chapters.json from bookmarks (discards manual range edits).
-python autoocr.py plan ../TestRuns/GriffElectroDyn/griffiths_4ed.pdf --force
+python autoocr.py plan book.pdf --force
 
 # Redo one chapter even if marked done; keep marker's per-batch raw output.
 python autoocr.py run book.pdf --only 2 --force --keep-parts
@@ -120,69 +119,63 @@ python autoocr.py run book.pdf --only 2 --force --keep-parts
 python autoocr.py stop-server
 
 # All PDFs in a folder (non-recursive by default; add --recursive).
-python autoocr.py run ./textbooks --out ./OCR_Output --mode fast
+python autoocr.py run ./books --out ./OCR_Output --mode fast
 ```
 
 ## A folder of PDFs
 
 `--input` accepts either one PDF or a directory of PDFs (add `--recursive`
-to include subdirectories). Each PDF is treated as its own book: it gets its
-own `<pdf-stem>/` output folder, its own `chapters.json`, preview, status and
-`book.md`.
+to include subdirectories). Each PDF is treated as its own book with its own
+`<pdf-stem>/` output folder, plan, preview, status and `book.md`.
 
-That is usually what you want when the folder holds several textbooks. If a
-single textbook is split into multiple PDFs (e.g. one PDF per chapter or
-volume), use `bind` first (next section) rather than treating each part as a
-separate book. Rename PDFs to avoid duplicate basenames in the same `--out`
-root. `plan`, `preview`, `show`, `run`, `status` and `stitch` all accept the
-same folder input.
+Use this when a folder contains several separate textbooks. If a single book
+is split across multiple PDFs (one per chapter, volume, etc.), use `bind`
+first so it is treated as one book. Rename PDFs to avoid duplicate basenames
+in the same `--out` root.
 
 ## Binding split PDFs into one book
 
-When a textbook is split into one PDF per chapter, preface, appendix, index,
-etc., write a small `bind.json` manifest listing the source PDFs in reading
-order. `bind` merges them page-for-page into one full-book PDF and creates the
-normal `chapters.json` plan (one section per source PDF, with cumulative
-0-based page ranges). It does not run OCR.
+If a book is split into one PDF per chapter, preface, appendix or index,
+write a small `bind.json` manifest listing the PDFs in reading order. `bind`
+merges them into one full-book PDF and creates the normal `chapters.json`
+plan (one section per source PDF, with cumulative 0-based page ranges). It
+does not run OCR.
 
 Example layout:
 
 ```text
-BooksStitching/TheoryOfSimpleLiquids/
+my_book/
 ├── bind.json
-├── Book/
-│   ├── Title-Page.pdf
-│   ├── Chapter-1-Introduction.pdf
-│   └── ...
-├── theory_of_simple_liquids.pdf   # generated by bind
-└── (OCR output goes to AutoOCR/OCR_Output/theory_of_simple_liquids/)
+├── parts/
+│   ├── 00_title.pdf
+│   ├── 01_chapter_1.pdf
+│   ├── 02_chapter_2.pdf
+│   └── 03_index.pdf
+└── my_book.pdf                    # generated by bind
 ```
-
-`bind.json`:
 
 ```json
 {
-  "title": "Theory of Simple Liquids",
+  "title": "My Book",
   "sources": [
-    {"file": "Book/Title-Page.pdf", "title": "Title Page", "kind": "frontmatter"},
-    {"file": "Book/Preface.pdf", "title": "Preface", "kind": "frontmatter"},
-    {"file": "Book/Chapter-1-Introduction.pdf", "title": "Chapter 1: Introduction", "kind": "chapter"},
-    {"file": "Book/Appendix-A.pdf", "title": "Appendix A: Useful Formulas", "kind": "appendix"},
-    {"file": "Book/Index.pdf", "title": "Index", "kind": "backmatter"}
+    {"file": "parts/00_title.pdf", "title": "Title Page", "kind": "frontmatter"},
+    {"file": "parts/01_chapter_1.pdf", "title": "Chapter 1: Introduction", "kind": "chapter"},
+    {"file": "parts/02_chapter_2.pdf", "title": "Chapter 2: Methods", "kind": "chapter"},
+    {"file": "parts/03_index.pdf", "title": "Index", "kind": "backmatter"}
   ]
 }
 ```
 
 ```bash
 # Inspect the sections/page ranges that would be produced (writes nothing).
-python autoocr.py bind BooksStitching/TheoryOfSimpleLiquids/bind.json --dry-run
+python autoocr.py bind my_book/bind.json --dry-run
 
 # Merge the PDFs and create the plan.
-python autoocr.py bind BooksStitching/TheoryOfSimpleLiquids/bind.json
+python autoocr.py bind my_book/bind.json
 
 # Then inspect boundaries and OCR as usual, using the merged PDF path printed by bind.
-python autoocr.py preview BooksStitching/TheoryOfSimpleLiquids/theory_of_simple_liquids.pdf
-python autoocr.py run BooksStitching/TheoryOfSimpleLiquids/theory_of_simple_liquids.pdf --mode balanced
+python autoocr.py preview my_book/my_book.pdf
+python autoocr.py run my_book/my_book.pdf --mode balanced
 ```
 
 Manifest rules:
@@ -190,129 +183,102 @@ Manifest rules:
 - `title` becomes the book slug (unless `"slug"` is provided).
 - `sources` is an ordered list. Each entry is either a filename string or an
   object with `file`, optional `title`, and optional `kind`.
-- Relative file paths are resolved from the manifest's directory.
-- Every page of each listed source PDF is included. Leave an unwanted file
-  (for example a duplicate appendix PDF) out of `sources`; duplicate entries
-  for the same path are rejected.
-- If a source `title` is omitted, it falls back to the filename; `kind` falls
-  back to the same auto-classification as `plan` (`chapter`, `frontmatter`,
-  `appendix`, `backmatter`, `section`).
-- By default the merged PDF is written next to the manifest as `<slug>.pdf`,
+- Relative paths are resolved from the manifest's directory. Duplicate source
+  paths are rejected.
+- Every page of each listed source is included. Leave unwanted files out of
+  `sources`.
+- Missing `title` falls back to the filename; missing `kind` is classified
+  automatically (`chapter`, `frontmatter`, `appendix`, `backmatter`, `section`).
+- By default the merged PDF is written next to the manifest as `<slug>.pdf`
   and the plan goes to `OCR_Output/<slug>/chapters.json`. Use `--pdf-dir` to
   put the merged PDF elsewhere and `--out` to change the output root.
-- `--force` rebuilds an existing merged PDF and `chapters.json`. Existing
-  per-chapter OCR output is left untouched, so delete or re-run those chapters
-  yourself if the page ranges changed.
+- `--force` rebuilds the merged PDF and plan. Existing chapter OCR output is
+  left untouched, so re-run chapters whose page ranges changed.
 
-`bind` also writes a PDF outline (bookmarks) into the merged PDF: one
-top-level bookmark for every manifest section, plus the nested bookmarks from
-each source PDF shifted to its merged page position. A source's own top-level
-page-0 root bookmark (usually its chapter/document title) is replaced by the
-manifest section title so chapter titles are not duplicated; bookmarks whose
-destinations cannot be resolved are skipped. The plan and OCR output still
-come from the manifest (`chapters.json`), not from these outline bookmarks.
+`bind` also writes a PDF outline: one top-level bookmark per manifest
+section, plus nested bookmarks copied from each source PDF and shifted to
+their merged page positions. A source PDF's page-0 root bookmark is replaced
+by the manifest section title to avoid duplicate chapter titles; unresolved
+destinations are skipped. The plan still comes from `chapters.json`.
+`source.json` records the manifest and per-source spans for provenance.
 
-`bind` records the manifest path and per-source page spans in the plan under
-`"bind"` (including how many source bookmarks each PDF contributed), and also
-writes `source.json` with the same provenance so a bound book can be audited
-easily. `pypdf` is required to write the outline; if it is missing, `bind`
-stops before writing anything and prints the `pip install pypdf` command.
+`pypdf` is required to write the outline. If it is missing, `bind` stops
+before writing anything and prints the install command.
 
 ## How chapter ranges are chosen
 
-1. **Top-level PDF bookmarks** are used (`pypdfium2` `get_toc()`). The first
-   numbered chapter (e.g. `1 Vector Analysis`) starts the chapter list.
-   Leading bookmarks become one `Front Matter` section unless
-   `--no-frontmatter` is passed. Following bookmarks (appendices, index) each
-   get their own section; each chapter runs until the page before the next
-   bookmark starts.
-   For Griffiths 4th ed. this yields 17 sections: Front Matter, 12 chapters,
-   Appendices A/B/C, Index.
+1. **Top-level PDF bookmarks** (`pypdfium2` `get_toc()`). The first numbered
+   chapter starts the chapter list; leading bookmarks become one `Front Matter`
+   section unless `--no-frontmatter` is passed. Chapters run until the page
+   before the next bookmark.
 2. **Text fallback** if there are no usable bookmarks: pages beginning with
    `CHAPTER N` are detected.
-3. **Bookmark fallback** if there are bookmarks but none are numbered
-   chapters: leading front-matter bookmarks are grouped, the rest become
-   sections.
-4. **Fixed chunks** of 25 pages as a last resort.
+3. **Bookmark fallback** if bookmarks exist but none are numbered chapters:
+   leading front-matter bookmarks are grouped, the rest become sections.
+4. **Fixed 25-page chunks** as a last resort.
 
-If a plan is clearly wrong, edit `chapters.json` by hand; the tool never
+If a plan is clearly wrong, edit `chapters.json` by hand. AutoOCR never
 rewrites an existing plan unless you pass `--force` to `plan`.
 
-## How batching and crash recovery work
+## Batching and recovery
 
-- Each chapter is processed in batches of at most `--max-pages` pages
-  (default **40**). Every batch is a separate `marker_single` subprocess, so
-  Python/ONNX/CUDA memory is released between batches and between chapters.
-  In VLM modes a single vLLM server container is kept alive across batches
-  for the whole `autoocr run` invocation and stopped at the end (see Modes).
-- If a marker call fails (non-zero exit, timeout, or no markdown produced),
-  the wrapper **halves the page range and retries recursively** until it
-  succeeds or reaches a single page. A single page gets one retry.
-- If a chapter still fails, it is marked `failed` in `_autoocr.json`, the
-  error and partial work stay under `.work/`, and the run continues with the
-  next chapter. Re-running resumes it. Completed chapters are skipped unless
+- Each chapter runs in batches of at most `--max-pages` pages (default
+  **40**). Every batch is a separate `marker_single` subprocess, releasing
+  memory between batches. In VLM modes one vLLM server is reused across the
+  whole run and stopped at the end.
+- If marker fails (non-zero exit, timeout, or no markdown), the batch range is
+  halved and retried recursively down to a single page (which gets one retry).
+- A chapter that still fails is marked `failed` in `_autoocr.json`, its logs
+  and partial work remain under `.work/`, and the run continues. Re-running
+  resumes pending/failed chapters; completed chapters are skipped unless
   `--force` is given.
-- `--timeout` (default 1800 s) kills a stuck marker call and its whole
-  process group. Ctrl-C also terminates the marker child, so GPU memory is
-  not left occupied.
-- Each marker call's stdout/stderr is saved to `.work/<slug>/<start>_<end>/marker.log`
-  (and the final part logs remain if `--keep-parts` is used).
-- Image/side files from all parts are copied into the chapter folder; if
-  marker reuses a filename across parts, it is renamed and the markdown link
-  is rewritten. `chapter.md` concatenates the parts in page order.
+- `--timeout` (default 1800 s) kills a stuck marker call and its process
+  group. Ctrl-C also terminates the marker child so GPU memory is not left
+  occupied.
+- Each marker call logs to `.work/<slug>/<start>_<end>/marker.log`. Use
+  `--keep-parts` to keep per-batch outputs.
+- Images and side files from all parts are copied into the chapter folder;
+  duplicate filenames are renamed and markdown links rewritten. `chapter.md`
+  concatenates parts in page order.
 
-For an 8 GB GPU, if you see CUDA OOM, lower `--max-pages` (e.g. 20) and
-increase `--timeout` if needed. Do **not** run two AutoOCR/marker processes
-in parallel on the same GPU.
+Chapters run sequentially to avoid GPU OOM. If you see CUDA memory errors,
+lower `--max-pages` (for example to 20) and increase `--timeout` if needed.
+Do not run two AutoOCR/marker processes in parallel on the same GPU.
 
-## Modes: quality first (balanced / vllm), fast fallback
+## Modes
 
-`autoocr.py` passes `--mode` straight to marker. Quality is the priority;
-a textbook can take a few hours.
+`autoocr.py` passes `--mode` directly to marker.
 
 | `--mode` | What runs | Server needed? | Notes |
 |---|---|---|---|
-| `balanced` (default) | PDF text layer where present; Surya 2.5 VLM for math/tables/scans and pages needing OCR | **Yes** | Best overall quality for normal textbooks: embedded text is preserved exactly and the VLM handles equations. Requires the vLLM container (or `SURYA_INFERENCE_URL`). |
-| `vllm` | Full-page Surya VLM on every page | **Yes** | Highest quality on scanned/hard pages and the most consistent layout, but slowest; same server requirement. |
-| `fast` | Indra ONNX layout + OCR, self-contained | No | Offline fallback that works with just the conda env. Math/equations can be lossy. |
-| `no_ocr` | Text layer + ONNX layout only | No | Very fast, skips OCR; misses math and scanned regions. |
-| `auto` | Marker picks: balanced on GPU, fast on CPU | Depends | On this machine GPU means balanced + server. |
+| `balanced` (default) | PDF text layer where present; Surya 2.5 VLM for math/tables/scans and pages needing OCR | **Yes** | Best overall quality for normal textbooks: embedded text is preserved and the VLM handles equations. Uses the vLLM container or `SURYA_INFERENCE_URL`. |
+| `vllm` | Full-page Surya VLM on every page | **Yes** | Highest quality on scanned/hard pages and most consistent layout, but slowest. |
+| `fast` | Indra ONNX layout + OCR, self-contained | No | Offline fallback using only the Python environment. Math/equations can be lossy. |
+| `no_ocr` | Text layer + ONNX layout only | No | Very fast; skips OCR and misses math/scanned regions. |
+| `auto` | Marker chooses balanced on GPU, fast on CPU | Depends | Useful when the same command may run with or without a GPU. |
 
-`balanced` is the recommended default for digital textbooks and `vllm` for
-scans where even the text layer is unreliable. Only use `fast` if you cannot
-run the vLLM container.
+`balanced` is the recommended default for digital textbooks, and `vllm` for
+scans where even the text layer is unreliable. Use `fast` if you cannot
+run the VLM container.
 
-### What autoocr sets up automatically
+### Automatic container setup
 
-For container-based modes, `autoocr.py` fixes the things that otherwise make
-Surya's vLLM backend fail on a medium/older GPU:
+For container-based modes, `autoocr.py` handles several common failure points.
 
-- Qualifies the image name (`vllm/vllm-openai:v0.25.1` ->
-  `docker.io/vllm/vllm-openai:v0.25.1`) so rootless **podman** does not fail
-  with `short-name resolution enforced but cannot prompt without a TTY`.
-- On GPUs without bfloat16 support (compute capability < 8.0, e.g. Turing
-  RTX 2080), sets `VLLM_DTYPE=float16`.
-- On GPUs with <= 16 GB VRAM, sets `VLLM_GPU_TYPE=t4` (smaller scheduler
-  profile: max 16 sequences / 4096 batched tokens) to avoid OOM at startup.
-- Sets `SURYA_INFERENCE_KEEP_ALIVE=1` for the duration of `autoocr run` so the
-  vLLM container is started once and reused across every batch/chapter/book,
-  then stopped at the end. On an 8 GB RTX 2080 Super, container startup takes
-  about 5-6 minutes (encoder-cache profiling dominates); inference itself is
-  fast. If a server was already running before the command, it is attached to
-  and left running. Set `SURYA_INFERENCE_KEEP_ALIVE=0` to disable reuse, or
-  set it to `1` yourself to manage the server's lifetime.
-- First run downloads the `vllm-openai` image (~8.8 GB compressed, ~19 GB on
-  disk) and the Surya model (~1.4 GB).
+- The first run downloads the vLLM image and Surya model; container startup
+  can take several minutes while vLLM profiles its encoder cache. Later
+  batches reuse the running server.
+- Keeps the vLLM container alive for the whole `autoocr run` invocation and
+  stops it at the end. If a server was already running, AutoOCR attaches to it
+  and leaves it running. Set `SURYA_INFERENCE_KEEP_ALIVE=0` to disable reuse.
 
 If the VLM server cannot be reached in `balanced` mode, marker silently falls
-back to Indra. `autoocr.py` detects that warning and logs
-`WARN: Surya VLM server was unavailable; marker fell back to Indra OCR...`,
-and stores it under `warnings` in `_autoocr.json` / `chapter_meta.json` so
-`status` shows it. A chapter with that warning should be re-run with
-`--force` once the server works.
+back to Indra. AutoOCR detects the warning and records it under `warnings` in
+`_autoocr.json` / `chapter_meta.json`, and `status` displays it. Re-run such a
+chapter with `--force` once the server works.
 
-You can also manage the server yourself and set `SURYA_INFERENCE_URL`;
-see `surya/inference` for the `llama-server` alternative. `autoocr.py`
+You can manage the server yourself and set `SURYA_INFERENCE_URL`; see
+Surya's inference documentation for the `llama-server` alternative. AutoOCR
 refuses `balanced`/`vllm`/`auto` early if neither a URL nor a local
 Docker/Podman/`llama-server` is available. Check with
 `python autoocr.py doctor`.
@@ -320,50 +286,36 @@ Docker/Podman/`llama-server` is available. Check with
 ## Inspecting chapter boundaries
 
 `preview` renders a contact sheet of the first and last page of every section
-with the section title and page numbers, plus a text preview
-(`chapters_preview.txt`) containing extracted text from those pages. This is
-usually enough to verify chapter boundaries without opening the PDF. For a
-closer look use `show --pages A-B` (0-based indices, same as the plan) or
-edit `chapters.json` and run `preview` again.
+with titles and page numbers, plus `chapters_preview.txt` containing text
+snippets from those pages. This is usually enough to verify boundaries
+without opening the PDF. For a closer look use `show --pages A-B` (0-based
+indices, same as the plan), or edit `chapters.json` and run `preview` again.
 
 ## Troubleshooting
 
 - **`marker_single not found`**: activate the conda environment or pass
   `--marker-bin /path/to/marker_single`.
-- **Balanced/vllm immediately errors**: no server prerequisite detected; use
-  `--mode fast` or start a server and set `SURYA_INFERENCE_URL`.
-- **First balanced/vllm run seems to hang for ~5-6 minutes**: expected on a
-  small GPU; vLLM is profiling its image encoder cache. The container is then
-  reused for the rest of the run (later batches take only seconds per startup).
-  Watch progress with `podman ps` / `podman logs -f surya-vllm-<port>`, and see
-  `autoocr.log` for `ok pages ...` lines.
+- **Balanced/vllm immediately errors**: no server prerequisite was detected.
+  Use `--mode fast`, or start a server and set `SURYA_INFERENCE_URL`.
+- **First balanced/vllm run takes several minutes**: expected while vLLM
+  profiles its image encoder cache. The server is reused afterwards. Watch
+  `podman ps` / `podman logs -f surya-vllm-<port>`, and look for `ok pages ...`
+  lines in `autoocr.log`.
 - **`status` shows `WARN: Surya VLM server was unavailable...`**: marker fell
-  back to Indra for that chapter (lower quality). Fix the server, then re-run
+  back to Indra for that chapter (lower quality). Fix the server, then run
   `python autoocr.py run book.pdf --mode balanced --force --only N`.
-- **Podman image pull / short name errors**: autoocr qualifies the image and
-  sets Turing float16 / small-GPU settings automatically; run
-  `python autoocr.py doctor` to see the active env overrides.
+- **Podman image pull / short-name errors**: AutoOCR qualifies the image name
+  and applies GPU-specific overrides automatically. Run
+  `python autoocr.py doctor` to see the active settings.
 - **A chapter is `failed`**: read `autoocr.log` and the `marker.log` under
-  `.work/`; fix the cause (e.g. lower `--max-pages`), then rerun the same
-  command (it resumes failed/pending chapters) or `--only N`.
-- **Stopped mid-chapter**: just rerun; finished chapters are skipped, the
-  incomplete chapter restarts its work directory.
-- **bad page range in plan**: edit `chapters.json`; keep `start`/`end`
+  `.work/`; fix the cause (e.g. lower `--max-pages`) and rerun the same
+  command (it resumes pending/failed chapters) or use `--only N`.
+- **Stopped mid-chapter**: rerun the command; completed chapters are skipped
+  and the incomplete chapter restarts its work directory.
+- **Bad page range in plan**: edit `chapters.json` and keep `start`/`end`
   ordered and non-overlapping. `run` validates before starting.
-- **inspecting a PDF without a text layer**: `show` will print little; rely
-  on the preview contact sheet.
-- **marker output has no images**: marker's `fast` mode did not emit image
-  files for the Griffiths test pages; if it does, they are copied and linked
-  automatically.
-
-## Deliberate limitations
-
-- Single-process sequential execution (GPU memory safety over speed).
-- Section detection uses top-level PDF bookmarks; deeply nested or
-  inconsistent bookmark trees are not interpreted semantically.
-- Bookmark destinations that cannot be resolved are skipped.
-- No automatic table-of-contents OCR; manual `chapters.json` edits cover
-  unusual books.
-- `book.md` includes front matter only if the plan has a `Front Matter`
-  section and it has been converted; images are linked relative to
-  `chapters/<slug>/`.
+- **Inspecting a PDF without a text layer**: `show` prints little; rely on
+  the preview contact sheet.
+- **Marker output has no images**: if marker's `fast` mode does not emit image
+  files, AutoOCR still produces markdown; when images exist, they are copied
+  and linked automatically.
